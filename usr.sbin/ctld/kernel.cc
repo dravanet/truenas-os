@@ -887,6 +887,8 @@ port::kernel_add()
 	error = ioctl(ctl_fd, CTL_ENABLE_PORT, &entry);
 	if (error != 0) {
 		log_warn("CTL_ENABLE_PORT ioctl failed");
+		if (!kernel_remove_port())
+			log_warn("failed to remove newly created port");
 		return (false);
 	}
 

@@ -122,6 +122,8 @@ struct auth_group {
 	bool add_initiator_portal(const char *initiator_portal);
 	bool initiator_permitted(const struct sockaddr *sa) const;
 
+	void control_reset();
+	void control_replace(auth_group &other);
 private:
 	void check_secret_length(const char *user, const char *secret,
 	    const char *secret_type);
@@ -192,7 +194,6 @@ struct portal_group {
 	struct conf *conf() const { return pg_conf; }
 	virtual const char *keyword() const = 0;
 	const char *name() const { return pg_name.c_str(); }
-	bool assigned() const { return pg_assigned; }
 	bool is_dummy() const;
 	bool is_redirecting() const { return !pg_redirection.empty(); }
 	struct auth_group *discovery_auth_group() const
@@ -240,6 +241,8 @@ struct portal_group {
 	int open_sockets(struct conf &oldconf);
 	void close_sockets();
 
+	void control_reset_discovery_auth_group();
+	void control_remove_port(struct target *target);
 protected:
 	struct conf			*pg_conf;
 	freebsd::nvlist_up		pg_options;
@@ -250,7 +253,6 @@ protected:
 	    discovery_filter::UNKNOWN;
 	bool				pg_foreign = false;
 	bool				pg_kernel = false;
-	bool				pg_assigned = false;
 	std::list<portal_up>	        pg_portals;
 	std::unordered_map<std::string, port *> pg_ports;
 	std::string			pg_offload;
@@ -269,6 +271,7 @@ struct port {
 
 	struct target *target() const { return p_target; }
 	virtual struct auth_group *auth_group() const { return nullptr; }
+	virtual void control_reset_auth_group() {}
 	virtual struct portal_group *portal_group() const { return nullptr; }
 
 	virtual bool is_dummy() const { return false; }
@@ -281,6 +284,8 @@ struct port {
 
 	virtual bool kernel_create_port() = 0;
 	virtual bool kernel_remove_port() = 0;
+
+	uint32_t ctl_port() const { return p_ctl_port; }
 
 protected:
 	struct target			*p_target;
@@ -297,6 +302,7 @@ struct portal_group_port : public port {
 
 	struct auth_group *auth_group() const override
 	{ return p_auth_group.get(); }
+	void control_reset_auth_group() override { p_auth_group.reset(); }
 	struct portal_group *portal_group() const override
 	{ return p_portal_group; }
 
@@ -356,6 +362,7 @@ struct lun {
 	bool set_size(uint64_t value);
 
 	bool changed(const struct lun &old) const;
+	bool control_requires_recreate(const struct lun &newlun) const;
 	bool verify();
 
 	bool kernel_add();
@@ -419,6 +426,8 @@ struct target {
 	void remove_port(struct port *port);
 	void verify();
 
+	void control_reset_auth();
+	void control_set_lun(int idx, struct lun *lun);
 protected:
 	bool use_private_auth(const char *keyword);
 	bool add_lun(u_int id, const char *lun_label, const char *lun_name);
@@ -516,6 +525,16 @@ struct conf {
 	void shutdown();
 	bool verify();
 
+	bool control_del_auth_group(std::string_view ag_name);
+	bool control_del_lun(struct lun *lun);
+	bool control_del_target(std::string_view target_name,
+	    bool refresh_isns);
+	std::string control_primary_target_name() const;
+	void control_remove_port(struct port *port);
+	bool control_insert_lun(std::unique_ptr<lun> &newlun);
+	bool control_map_lun(struct lun *lun, uint32_t from_lun,
+	    uint32_t to_lun);
+	void control_refresh_isns(std::string_view old_primary);
 private:
 	struct isns_req isns_register_request(const char *hostname);
 	struct isns_req isns_check_request(const char *hostname);
