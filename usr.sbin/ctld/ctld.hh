@@ -123,6 +123,7 @@ struct auth_group {
 	bool initiator_permitted(const struct sockaddr *sa) const;
 
 	void control_reset();
+	void control_replace(auth_group &other);
 private:
 	void check_secret_length(const char *user, const char *secret,
 	    const char *secret_type);

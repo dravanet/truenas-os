@@ -513,6 +513,13 @@ unquote(std::string_view src, std::string *dst)
 }
 
 static bool
+is_builtin_auth_group(std::string_view name)
+{
+	return (name == "default" || name == "no-authentication" ||
+	    name == "no-access");
+}
+
+static bool
 is_dummy_target_port(const struct port *port)
 {
 	const auto *pgport = dynamic_cast<const portal_group_port *>(port);
@@ -562,81 +569,131 @@ apply_lun_map_ops(const std::vector<lun_map_op> &ops)
 	return (true);
 }
 
+static auth_group_sp
+find_or_create_default_auth_group(struct conf *conf)
+{
+	auto ag = conf->find_auth_group("default");
+	if (!ag) {
+		conf->add_auth_group("default");
+		ag = conf->find_auth_group("default");
+	}
+	return (ag);
+}
+
+static bool
+decode_auth_credentials(std::string_view raw, std::vector<std::string> *fields)
+{
+	std::vector<std::string_view> parts;
+	std::string outer;
+
+	if (raw.find(':') == std::string_view::npos) {
+		/*
+		 * Middleware form: the joined credential string is
+		 * percent-encoded again, so the field separator appears as
+		 * "%3A" in the raw value.  Decode the outer layer, split the
+		 * fields, then decode each field.
+		 */
+		if (!unquote(raw, &outer))
+			return (false);
+		parts = split_exact(outer, ':');
+	} else {
+		/*
+		 * Specification form: literal ':' separators, with each field
+		 * percent-encoded once.
+		 */
+		parts = split_exact(raw, ':');
+	}
+
+	if (parts.size() != 2 && parts.size() != 4)
+		return (false);
+
+	fields->clear();
+	fields->reserve(parts.size());
+	for (std::string_view part : parts) {
+		std::string decoded;
+		if (!unquote(part, &decoded) || decoded.empty())
+			return (false);
+		fields->push_back(std::move(decoded));
+	}
+
+	return (true);
+}
+
 void
 client::auth_group_set(struct conf &config, std::string_view id,
     const std::vector<arg> &args)
 {
-	static const char *help = "Usage: <id> [type[=none|deny|chap|chap-mutual]] [auth[=user:secret[:user2:secret2]]]...";
-	struct auth_group *ag;
+	static const char *help = "Usage: <id> [type=<type>] [auth=<credentials>]...";
 
 	if (id.empty()) {
 		do_write(help);
 		return;
 	}
-
-	if (id == "default") {
-		do_write("ERR: cannot update default");
+	if (is_builtin_auth_group(id)) {
+		do_write("ERR: cannot update built-in auth-group");
 		return;
 	}
 
-	ag = config.add_auth_group(std::string(id).c_str());
-	if (ag == NULL) {
-		auto ag_sp = config.find_auth_group(id);
-		if (!ag_sp) {
-			do_write("ERR: cannot create auth-group");
-			return;
-		}
-		ag = ag_sp.get();
-	}
+	std::string id_str(id);
+	auth_group validated(freebsd::stringf("auth-group \"%s\"",
+	    id_str.c_str()));
+	std::set<std::string_view> arg_seen;
 
 	for (const auto &arg : args) {
 		if (arg.name == "type") {
-			if (!arg.value.empty()) {
-				ag->control_reset();
-				if (!ag->set_type(arg.value.c_str())) {
-					do_write(
-					    "Failed to set auth-type to %s",
-					    arg.value.c_str());
-					return;
-				}
+			if (!arg_seen.insert(arg.name).second) {
+				do_write("ERR: duplicate arg: type");
+				return;
+			}
+			std::string value;
+			if (!unquote(arg.value, &value)) {
+				do_write("ERR: invalid percent encoding in type");
+				return;
+			}
+			if (value.empty() || !validated.set_type(value.c_str())) {
+				do_write("ERR: invalid auth type");
+				return;
 			}
 		} else if (arg.name == "auth") {
-			if (!arg.value.empty()) {
-				auto parts = split(arg.value, ':');
-
-				if (parts.size() < 2) {
-					do_write(
-					    "AG %s: invalid auth, incomplete",
-					    std::string(id).c_str());
-					return;
-				}
-
-				std::string user_uq = unquote(parts[0]);
-				std::string secret_uq = unquote(parts[1]);
-				std::string user2_uq = parts.size() > 2 ? unquote(parts[2]) : "";
-				std::string secret2_uq = parts.size() > 3 ? unquote(parts[3]) : "";
-
-				bool success;
-				if (user2_uq.empty() || secret2_uq.empty()) {
-					success = ag->add_chap(user_uq.c_str(),
-					    secret_uq.c_str());
-				} else {
-					success = ag->add_chap_mutual(user_uq.c_str(),
-					    secret_uq.c_str(), user2_uq.c_str(), secret2_uq.c_str());
-				}
-
-				if (!success) {
-					do_write(
-					    "Failed to add auth");
-					return;
-				}
+			std::vector<std::string> fields;
+			if (!decode_auth_credentials(arg.value, &fields)) {
+				do_write("ERR: invalid auth credentials");
+				return;
+			}
+			bool ok;
+			if (fields.size() == 2) {
+				ok = validated.add_chap(fields[0].c_str(),
+				    fields[1].c_str());
+			} else {
+				ok = validated.add_chap_mutual(fields[0].c_str(),
+				    fields[1].c_str(), fields[2].c_str(),
+				    fields[3].c_str());
+			}
+			if (!ok) {
+				do_write("ERR: invalid auth credentials");
+				return;
 			}
 		} else {
-			do_write("UNKNOWN_ARG");
+			do_write("ERR: unknown arg: %s",
+			    std::string(arg.name).c_str());
 			return;
 		}
 	}
 
+	auto ag = config.find_auth_group(id);
+	if (!ag) {
+		if (config.add_auth_group(id_str.c_str()) == nullptr) {
+			do_write("ERR: cannot create auth-group");
+			return;
+		}
+		ag = config.find_auth_group(id);
+		if (!ag) {
+			do_write("ERR: cannot create auth-group");
+			return;
+		}
+	}
+
+	ag->control_replace(validated);
 	do_write("OK");
 }
 
@@ -645,20 +702,21 @@ client::auth_group_del(struct conf &config, std::string_view id,
     const std::vector<arg> &args)
 {
 	static const char *help = "Usage: <id>";
-	(void)args;
 
 	if (id.empty()) {
 		do_write(help);
 		return;
 	}
-
-	if (id == "default") {
-		do_write("ERR: cannot delete default");
+	if (!args.empty()) {
+		do_write("ERR: unexpected arguments");
+		return;
+	}
+	if (is_builtin_auth_group(id)) {
+		do_write("ERR: cannot delete built-in auth-group");
 		return;
 	}
 
-	auto ok = config.control_del_auth_group(id);
-	if (!ok) {
+	if (!config.control_del_auth_group(id)) {
 		do_write("OK - not found");
 		return;
 	}
@@ -1077,8 +1135,8 @@ client::target_del(struct conf &config, std::string_view id,
 
 // Additional methods defined in ctld.hh that require control-specific logic are implemented here.
 
-// This method is called when the control interface needs to reset the state of an auth group
-void auth_group::control_reset()
+void
+auth_group::control_reset()
 {
 	ag_type = auth_type::UNKNOWN;
 	ag_auths.clear();
@@ -1088,56 +1146,64 @@ void auth_group::control_reset()
 	ag_initiator_portals.clear();
 }
 
-bool conf::control_del_auth_group(std::string_view ag_name)
+void
+auth_group::control_replace(auth_group &other)
+{
+	ag_type = other.ag_type;
+	ag_auths = std::move(other.ag_auths);
+	ag_host_names = std::move(other.ag_host_names);
+	ag_host_addresses = std::move(other.ag_host_addresses);
+	ag_initiator_names = std::move(other.ag_initiator_names);
+	ag_initiator_portals = std::move(other.ag_initiator_portals);
+}
+
+bool
+conf::control_del_auth_group(std::string_view ag_name)
 {
 	auto it = conf_auth_groups.find(std::string(ag_name));
 	if (it == conf_auth_groups.end())
-		return false;
+		return (false);
 
 	auto ag = it->second.get();
 
-	// reset targets' auth group to default if it matches the one being deleted
-	for (auto &tgt : conf_targets) {
-		if (tgt.second->auth_group() == ag) {
-			tgt.second->control_reset_auth();
-		}
+	for (auto &kv : conf_targets) {
+		if (kv.second->auth_group() == ag)
+			kv.second->control_reset_auth();
+	}
+	for (auto &kv : conf_controllers) {
+		if (kv.second->auth_group() == ag)
+			kv.second->control_reset_auth();
 	}
 
-	// reset ports' auth group to default if it matches the one being deleted
-	for (auto &port : conf_ports) {
-		if (port.second->auth_group() == ag) {
-			port.second->control_reset_auth_group();
-		}
+	for (auto &kv : conf_ports) {
+		if (kv.second->auth_group() == ag)
+			kv.second->control_reset_auth_group();
 	}
 
-	// reset portal groups' discovery auth group to default if it matches the one being deleted
-	for (auto &pg : conf_portal_groups) {
-		if (pg.second->discovery_auth_group() == ag) {
-			pg.second->control_reset_discovery_auth_group();
-		}
+	for (auto &kv : conf_portal_groups) {
+		if (kv.second->discovery_auth_group() == ag)
+			kv.second->control_reset_discovery_auth_group();
 	}
-
-	// reset transport groups' discovery auth group to default if it matches the one being deleted
-	for (auto &tg : conf_transport_groups) {
-		if (tg.second->discovery_auth_group() == ag) {
-			tg.second->control_reset_discovery_auth_group();
-		}
+	for (auto &kv : conf_transport_groups) {
+		if (kv.second->discovery_auth_group() == ag)
+			kv.second->control_reset_discovery_auth_group();
 	}
 
 	conf_auth_groups.erase(it);
-
-	return true;
+	return (true);
 }
 
-void target::control_reset_auth()
+void
+target::control_reset_auth()
 {
 	t_private_auth = false;
-	t_auth_group = t_conf->find_auth_group("default");
+	t_auth_group = find_or_create_default_auth_group(t_conf);
 }
 
-void portal_group::control_reset_discovery_auth_group()
+void
+portal_group::control_reset_discovery_auth_group()
 {
-	pg_discovery_auth_group = pg_conf->find_auth_group("default");
+	pg_discovery_auth_group = find_or_create_default_auth_group(pg_conf);
 }
 
 void conf::control_del_lun(std::string_view lun_name)
