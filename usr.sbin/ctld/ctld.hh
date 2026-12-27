@@ -360,6 +360,7 @@ struct lun {
 	bool set_size(uint64_t value);
 
 	bool changed(const struct lun &old) const;
+	bool control_requires_recreate(const struct lun &newlun) const;
 	bool verify();
 
 	bool kernel_add();
@@ -529,9 +530,10 @@ struct conf {
 	bool verify();
 
 	bool control_del_auth_group(std::string_view ag_name);
-	void control_del_lun(std::string_view lun_name);
+	bool control_del_lun(struct lun *lun);
 	void control_del_target(std::string_view target_name);
 	void control_del_port(struct target *target, struct portal_group *pg);
+	bool control_insert_lun(std::unique_ptr<lun> &newlun);
 	bool control_map_lun(struct lun *lun, uint32_t from_lun,
 	    uint32_t to_lun);
 private:

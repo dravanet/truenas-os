@@ -728,126 +728,170 @@ void
 client::lun_set(struct conf &config, std::string_view id,
     const std::vector<arg> &args)
 {
-	static const char *help = "Usage: <id> [backend[=block|ramdisk]] [blocksize[=size]] [ctl-lun=lun_id] [device-id[=string]] [device-type[=type]] [option=name[=val]] [path=path] [serial[=string]] [size[=size]]";
+	static const char *help = "Usage: <id> [backend=<block|ramdisk>] [blocksize=<size>] [ctl-lun=<lun_id>] [device-id=<string>] [device-type=<type>] [option=<name>=<value>]... [path=<path>] [serial=<string>] [size=<size>]";
 
 	if (id.empty()) {
 		do_write(help);
 		return;
 	}
 
-	struct lun newlun(&config, id);
+	auto newlun = std::make_unique<lun>(&config, id);
+	std::set<std::string_view> arg_seen;
+
+	auto reject_duplicate_arg = [&](std::string_view name) {
+		if (!arg_seen.insert(name).second) {
+			do_write("ERR: duplicate arg: %s",
+			    std::string(name).c_str());
+			return (true);
+		}
+		return (false);
+	};
+
 	for (const auto &arg : args) {
 		if (arg.name == "backend") {
-			if (!newlun.set_backend(arg.value)) {
-				do_write(
-				    "ERR: backend: invalid value");
+			if (reject_duplicate_arg(arg.name))
+				return;
+			std::string value;
+			if (!unquote(arg.value, &value)) {
+				do_write("ERR: invalid percent encoding in backend");
+				return;
+			}
+			if (value != "block" && value != "ramdisk") {
+				do_write("ERR: backend: invalid value");
+				return;
+			}
+			if (!newlun->set_backend(value)) {
+				do_write("ERR: backend: invalid value");
 				return;
 			}
 		} else if (arg.name == "blocksize") {
+			if (reject_duplicate_arg(arg.name))
+				return;
+			std::string raw;
 			unsigned long value;
-
-			if (!parse_unsigned_long(arg.value, &value) ||
-			    !newlun.set_blocksize(value)) {
-				do_write(
-				    "ERR: blocksize: invalid value");
+			if (!unquote(arg.value, &raw) ||
+			    !parse_unsigned_long(raw, &value) ||
+			    value == 0 || value > static_cast<unsigned long>(INT_MAX) ||
+			    !newlun->set_blocksize(static_cast<size_t>(value))) {
+				do_write("ERR: blocksize: invalid value");
 				return;
 			}
 		} else if (arg.name == "ctl-lun") {
+			if (reject_duplicate_arg(arg.name))
+				return;
+			std::string raw;
 			unsigned long value;
-
-			if (!parse_unsigned_long(arg.value, &value) ||
-			    value > UINT32_MAX ||
-			    !newlun.set_ctl_lun(static_cast<uint32_t>(value))) {
-				do_write(
-				    "ERR: ctl-lun: invalid value");
+			if (!unquote(arg.value, &raw) ||
+			    !parse_unsigned_long(raw, &value) ||
+			    value > static_cast<unsigned long>(INT_MAX) ||
+			    !newlun->set_ctl_lun(static_cast<uint32_t>(value))) {
+				do_write("ERR: ctl-lun: invalid value");
 				return;
 			}
 		} else if (arg.name == "device-id") {
-			if (!newlun.set_device_id(arg.value)) {
-				do_write(
-				    "ERR: device-id: invalid value");
+			if (reject_duplicate_arg(arg.name))
+				return;
+			std::string value;
+			if (!unquote(arg.value, &value) ||
+			    !newlun->set_device_id(value)) {
+				do_write("ERR: device-id: invalid value");
 				return;
 			}
 		} else if (arg.name == "device-type") {
-			if (!arg.value.empty()) {
-				if (!newlun.set_device_type(arg.value.c_str())) {
-					do_write(
-					    "ERR: device-type: invalid value");
-					return;
-				}
+			if (reject_duplicate_arg(arg.name))
+				return;
+			std::string value;
+			if (!unquote(arg.value, &value) || value.empty() ||
+			    !newlun->set_device_type(value.c_str())) {
+				do_write("ERR: device-type: invalid value");
+				return;
 			}
 		} else if (arg.name == "option") {
 			auto eq_pos = arg.value.find('=');
 			if (eq_pos == std::string::npos) {
-				do_write(
-				    "ERR: must specify option name");
+				do_write("ERR: option: must specify name=value");
 				return;
 			}
-
-			std::string opname(arg.value.substr(0, eq_pos));
-			std::string value_uq = unquote(arg.value.substr(eq_pos + 1));
-			if (!value_uq.empty()) {
-				if (!newlun.add_option(opname.c_str(), value_uq.c_str())) {
-					do_write(
-					    "ERR: option: invalid value");
-					return;
-				}
+			std::string opname, opvalue;
+			if (!unquote(
+			    std::string_view(arg.value).substr(0, eq_pos),
+			    &opname) || opname.empty() ||
+			    !unquote(
+			    std::string_view(arg.value).substr(eq_pos + 1),
+			    &opvalue)) {
+				do_write("ERR: option: invalid value");
+				return;
+			}
+			if (!newlun->add_option(opname.c_str(), opvalue.c_str())) {
+				do_write("ERR: option: invalid value");
+				return;
 			}
 		} else if (arg.name == "path") {
-			if (!newlun.set_path(arg.value)) {
-				do_write(
-				    "ERR: path: invalid value");
+			if (reject_duplicate_arg(arg.name))
+				return;
+			std::string value;
+			if (!unquote(arg.value, &value) ||
+			    !newlun->set_path(value)) {
+				do_write("ERR: path: invalid value");
 				return;
 			}
 		} else if (arg.name == "serial") {
-			if (!newlun.set_serial(arg.value)) {
-				do_write(
-				    "ERR: serial: invalid value");
+			if (reject_duplicate_arg(arg.name))
+				return;
+			std::string value;
+			if (!unquote(arg.value, &value) ||
+			    !newlun->set_serial(value)) {
+				do_write("ERR: serial: invalid value");
 				return;
 			}
 		} else if (arg.name == "size") {
+			if (reject_duplicate_arg(arg.name))
+				return;
+			std::string raw;
 			unsigned long long value;
-
-			if (!parse_unsigned_long_long(arg.value, &value) ||
-			    !newlun.set_size(value)) {
-				do_write(
-				    "ERR: size: invalid value");
+			if (!unquote(arg.value, &raw) ||
+			    !parse_unsigned_long_long(raw, &value) ||
+			    !newlun->set_size(value)) {
+				do_write("ERR: size: invalid value");
 				return;
 			}
 		} else {
-			do_write("ERR: unknown arg: %s", std::string(arg.name).c_str());
+			do_write("ERR: unknown arg: %s",
+			    std::string(arg.name).c_str());
 			return;
 		}
 	}
 
-	if (!newlun.verify()) {
+	if (!newlun->verify()) {
 		do_write("ERR: lun verification failed");
 		return;
 	}
 
 	struct lun *oldlun = config.find_lun(id);
 	if (oldlun == nullptr) {
-		oldlun = config.add_lun(std::string(id).c_str());
-		if (oldlun == nullptr) {
+		if (!newlun->kernel_add()) {
 			do_write("ERR: failed to add lun");
 			return;
 		}
-		*oldlun = std::move(newlun);
-		oldlun->kernel_add();
+		struct lun *newptr = newlun.get();
+		if (!config.control_insert_lun(newlun)) {
+			if (newptr->ctl_lun() >= 0 && !newptr->kernel_remove())
+				log_warnx("failed to roll back lun \"%s\"",
+				    newptr->name());
+			do_write("ERR: failed to add lun");
+			return;
+		}
 		do_write("OK");
 		return;
 	}
 
 	int old_id = oldlun->ctl_lun();
-	// If ctl-lun is not specified, keep the old one
-	if (newlun.ctl_lun() == -1) {
-		newlun.set_ctl_lun(old_id);
-	}
+	bool recreate = old_id < 0 ||
+	    newlun->ctl_lun() != old_id ||
+	    newlun->control_requires_recreate(*oldlun);
 
-	bool recreate = newlun.ctl_lun() != old_id ||
-	    newlun.changed(*oldlun);
 	if (!recreate) {
-		if (!newlun.kernel_modify()) {
+		if (!newlun->kernel_modify()) {
 			do_write("ERR: failed to modify lun");
 			return;
 		}
@@ -856,7 +900,7 @@ client::lun_set(struct conf &config, std::string_view id,
 			do_write("ERR: failed to remove lun");
 			return;
 		}
-		if (!newlun.kernel_add()) {
+		if (!newlun->kernel_add()) {
 			if (old_id >= 0 && !oldlun->kernel_add())
 				log_warnx("failed to restore lun \"%s\"",
 				    oldlun->name());
@@ -864,15 +908,15 @@ client::lun_set(struct conf &config, std::string_view id,
 			return;
 		}
 
-		int new_id = newlun.ctl_lun();
+		int new_id = newlun->ctl_lun();
 		if (new_id != old_id) {
 			uint32_t from = old_id >= 0 ?
 			    static_cast<uint32_t>(old_id) : UINT32_MAX;
 			if (!config.control_map_lun(oldlun, from,
 			    static_cast<uint32_t>(new_id))) {
-				if (new_id >= 0 && !newlun.kernel_remove())
+				if (new_id >= 0 && !newlun->kernel_remove())
 					log_warnx("failed to roll back lun "
-					    "\"%s\"", newlun.name());
+					    "\"%s\"", newlun->name());
 				if (old_id >= 0 && !oldlun->kernel_add())
 					log_warnx("failed to restore lun "
 					    "\"%s\"", oldlun->name());
@@ -882,7 +926,7 @@ client::lun_set(struct conf &config, std::string_view id,
 		}
 	}
 
-	*oldlun = std::move(newlun);
+	*oldlun = std::move(*newlun);
 	do_write("OK");
 }
 
@@ -891,16 +935,18 @@ client::lun_del(struct conf &config, std::string_view id,
     const std::vector<arg> &args)
 {
 	static const char *help = "Usage: <id>";
-	struct lun *lun;
-	(void)args;
 
 	if (id.empty()) {
 		do_write(help);
 		return;
 	}
+	if (!args.empty()) {
+		do_write("ERR: unexpected arguments");
+		return;
+	}
 
-	lun = config.find_lun(std::string(id).c_str());
-	if (lun == NULL) {
+	struct lun *lun = config.find_lun(id);
+	if (lun == nullptr) {
 		do_write("OK - not found");
 		return;
 	}
@@ -923,7 +969,8 @@ client::lun_del(struct conf &config, std::string_view id,
 	}
 
 	config.delete_target_luns(lun);
-	config.control_del_lun(id);
+	if (!config.control_del_lun(lun))
+		log_warnx("failed to delete lun \"%s\"", lun->name());
 
 	do_write("OK");
 }
@@ -1206,9 +1253,16 @@ portal_group::control_reset_discovery_auth_group()
 	pg_discovery_auth_group = find_or_create_default_auth_group(pg_conf);
 }
 
-void conf::control_del_lun(std::string_view lun_name)
+bool
+conf::control_del_lun(struct lun *lun)
 {
-	conf_luns.erase(std::string(lun_name));
+	for (auto it = conf_luns.begin(); it != conf_luns.end(); ++it) {
+		if (it->second.get() == lun) {
+			conf_luns.erase(it);
+			return (true);
+		}
+	}
+	return (false);
 }
 
 void target::control_set_lun(int idx, struct lun *lun)
@@ -1220,8 +1274,22 @@ void target::control_set_lun(int idx, struct lun *lun)
 	t_luns[idx] = lun;
 }
 
-bool conf::control_map_lun(struct lun *lun, uint32_t from_lun,
-    uint32_t to_lun)
+bool
+conf::control_insert_lun(std::unique_ptr<lun> &newlun)
+{
+	if (!newlun)
+		return (false);
+
+	std::string name(newlun->name());
+	if (conf_luns.find(name) != conf_luns.end())
+		return (false);
+
+	auto pair = conf_luns.emplace(std::move(name), std::move(newlun));
+	return (pair.second);
+}
+
+bool
+conf::control_map_lun(struct lun *lun, uint32_t from_lun, uint32_t to_lun)
 {
 	if (lun == nullptr)
 		return (false);
@@ -1272,4 +1340,16 @@ void conf::control_del_port(struct target *target, struct portal_group *pg)
 void portal_group::control_remove_port(struct target *target)
 {
 	pg_ports.erase(target->name());
+}
+
+bool
+lun::control_requires_recreate(const struct lun &newlun) const
+{
+	if (changed(newlun))
+		return (true);
+	if (l_device_type != newlun.l_device_type)
+		return (true);
+	if (l_size != newlun.l_size && newlun.l_size == 0)
+		return (true);
+	return (false);
 }
