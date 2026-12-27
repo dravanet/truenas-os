@@ -33,8 +33,10 @@
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
+#include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -46,13 +48,17 @@
 #include <cam/ctl/ctl_ioctl.h>
 
 #include <algorithm>
+#include <array>
 #include <exception>
 #include <list>
 #include <map>
 #include <memory>
+#include <set>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include "ctld.hh"
@@ -107,8 +113,10 @@ const std::map<std::string, client::command_func>& client::get_commands() {
 	return commands;
 }
 
-static std::string unquote(std::string_view src);
+static bool unquote(std::string_view src, std::string *dst);
 static std::vector<std::string_view> split(std::string_view str, char delim);
+static std::vector<std::string_view> split_exact(std::string_view str,
+    char delim);
 
 static bool
 parse_unsigned_long(const std::string &str, unsigned long *value)
@@ -181,56 +189,6 @@ parse_int(const std::string &str, int *value)
 		return (false);
 
 	*value = parsed;
-	return (true);
-}
-
-static bool
-is_dummy_target_port(const struct port *port)
-{
-	const auto *pgport = dynamic_cast<const portal_group_port *>(port);
-	return (pgport != nullptr && pgport->is_dummy());
-}
-
-struct lun_map_op {
-	struct port *port;
-	uint32_t plun;
-	uint32_t old_lun;
-	uint32_t new_lun;
-};
-
-static bool
-apply_lun_map_ops(const std::vector<lun_map_op> &ops)
-{
-	std::vector<lun_map_op> applied;
-	applied.reserve(ops.size());
-
-	for (const lun_map_op &op : ops) {
-		if (op.old_lun == op.new_lun)
-			continue;
-
-		struct ctl_lun_map lm;
-		lm.port = op.port->ctl_port();
-		lm.plun = op.plun;
-		lm.lun = op.new_lun;
-		if (ioctl(ctl_fd, CTL_LUN_MAP, &lm) != 0) {
-			log_warn("CTL_LUN_MAP ioctl failed for port %u lun %u",
-			    lm.port, lm.plun);
-			for (auto it = applied.rbegin(); it != applied.rend();
-			    ++it) {
-				struct ctl_lun_map rlm;
-				rlm.port = it->port->ctl_port();
-				rlm.plun = it->plun;
-				rlm.lun = it->old_lun;
-				if (ioctl(ctl_fd, CTL_LUN_MAP, &rlm) != 0)
-					log_warn("failed to restore CTL_LUN_MAP "
-					    "for port %u lun %u", rlm.port,
-					    rlm.plun);
-			}
-			return (false);
-		}
-		applied.push_back(op);
-	}
-
 	return (true);
 }
 
@@ -374,7 +332,8 @@ client::close()
 	fd = -1;
 }
 
-static std::vector<std::string_view> split(std::string_view str, char delim)
+static std::vector<std::string_view>
+split(std::string_view str, char delim)
 {
 	std::vector<std::string_view> tokens;
 	size_t start = 0;
@@ -389,7 +348,7 @@ static std::vector<std::string_view> split(std::string_view str, char delim)
 	if (start < str.length())
 		tokens.push_back(str.substr(start));
 
-	return tokens;
+	return (tokens);
 }
 
 void
@@ -421,9 +380,6 @@ client::do_read(struct conf &config)
 	}
 
 	std::string_view cmd = tokens[0];
-	std::string id;
-	if (tokens.size() > 1)
-		id = unquote(tokens[1]);
 
 	const auto& commands = get_commands();
 	auto it = commands.find(std::string(cmd));
@@ -432,20 +388,24 @@ client::do_read(struct conf &config)
 		return;
 	}
 
+	std::string id;
+	if (tokens.size() > 1 && !unquote(tokens[1], &id)) {
+		do_write("ERR: invalid percent encoding in id");
+		return;
+	}
+
 	std::vector<arg> args;
 	for (size_t i = 2; i < tokens.size(); i++) {
 		auto eq_pos = tokens[i].find('=');
+		arg a;
 		if (eq_pos != std::string_view::npos) {
-			arg a;
 			a.name = tokens[i].substr(0, eq_pos);
-			a.value = unquote(tokens[i].substr(eq_pos + 1));
-			args.push_back(std::move(a));
+			a.value = std::string(tokens[i].substr(eq_pos + 1));
 		} else {
-			arg a;
 			a.name = tokens[i];
-			a.value = "";
-			args.push_back(std::move(a));
+			a.value.clear();
 		}
+		args.push_back(std::move(a));
 	}
 
 	try {
@@ -492,6 +452,114 @@ client::do_write(const char *fmt, ...)
 	if (send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) !=
 	    static_cast<ssize_t>(msg.size()))
 		close();
+}
+
+static std::vector<std::string_view>
+split_exact(std::string_view str, char delim)
+{
+	std::vector<std::string_view> tokens;
+	size_t start = 0;
+
+	for (;;) {
+		size_t end = str.find(delim, start);
+		if (end == std::string_view::npos) {
+			tokens.push_back(str.substr(start));
+			break;
+		}
+		tokens.push_back(str.substr(start, end - start));
+		start = end + 1;
+	}
+
+	return tokens;
+}
+
+static int
+hex_value(char ch)
+{
+	if (ch >= '0' && ch <= '9')
+		return (ch - '0');
+	if (ch >= 'a' && ch <= 'f')
+		return (ch - 'a' + 10);
+	if (ch >= 'A' && ch <= 'F')
+		return (ch - 'A' + 10);
+	return (-1);
+}
+
+static bool
+unquote(std::string_view src, std::string *dst)
+{
+	std::string out;
+	out.reserve(src.length());
+
+	for (size_t i = 0; i < src.length(); i++) {
+		char ch = src[i];
+		if (ch == '%') {
+			if (i + 2 >= src.length())
+				return (false);
+			int hi = hex_value(src[i + 1]);
+			int lo = hex_value(src[i + 2]);
+			if (hi < 0 || lo < 0)
+				return (false);
+			ch = static_cast<char>((hi << 4) | lo);
+			i += 2;
+		}
+		if (ch == '\0')
+			return (false);
+		out.push_back(ch);
+	}
+
+	*dst = std::move(out);
+	return (true);
+}
+
+static bool
+is_dummy_target_port(const struct port *port)
+{
+	const auto *pgport = dynamic_cast<const portal_group_port *>(port);
+	return (pgport != nullptr && pgport->is_dummy());
+}
+
+struct lun_map_op {
+	struct port *port;
+	uint32_t plun;
+	uint32_t old_lun;
+	uint32_t new_lun;
+};
+
+static bool
+apply_lun_map_ops(const std::vector<lun_map_op> &ops)
+{
+	std::vector<lun_map_op> applied;
+	applied.reserve(ops.size());
+
+	for (const lun_map_op &op : ops) {
+		if (op.old_lun == op.new_lun)
+			continue;
+
+		struct ctl_lun_map lm;
+		lm.port = op.port->ctl_port();
+		lm.plun = op.plun;
+		lm.lun = op.new_lun;
+		if (ioctl(ctl_fd, CTL_LUN_MAP, &lm) != 0) {
+			log_warn("CTL_LUN_MAP ioctl failed for port %u lun %u",
+			    lm.port, lm.plun);
+			for (auto it = applied.rbegin(); it != applied.rend();
+			    ++it) {
+				struct ctl_lun_map rlm;
+				rlm.port = it->port->ctl_port();
+				rlm.plun = it->plun;
+				rlm.lun = it->old_lun;
+				if (ioctl(ctl_fd, CTL_LUN_MAP, &rlm) != 0)
+					log_warn("failed to restore CTL_LUN_MAP "
+					    "for port %u lun %u", rlm.port,
+					    rlm.plun);
+			}
+			return (false);
+		}
+		applied.push_back(op);
+	}
+
+	return (true);
 }
 
 void
@@ -1005,44 +1073,6 @@ client::target_del(struct conf &config, std::string_view id,
 	config.control_del_target(id);
 
 	do_write("OK");
-}
-
-static inline char
-nibble(char ch)
-{
-	switch (ch) {
-	case '0' ... '9':
-		return (ch - '0');
-	case 'a' ... 'f':
-		return (ch - 'a' + 10);
-	case 'A' ... 'F':
-		return (ch - 'A' + 10);
-	}
-
-	return (0);
-}
-
-static std::string
-unquote(std::string_view src)
-{
-	if (src.empty())
-		return "";
-
-	std::string dst;
-	dst.reserve(src.length());
-
-	for (size_t i = 0; i < src.length(); i++) {
-		char ch = src[i];
-
-		if (ch == '%' && i + 2 < src.length()) {
-			ch = (nibble(src[i + 1]) << 4) | nibble(src[i + 2]);
-			i += 2;
-		}
-
-		dst.push_back(ch);
-	}
-
-	return dst;
 }
 
 // Additional methods defined in ctld.hh that require control-specific logic are implemented here.
