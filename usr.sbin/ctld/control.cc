@@ -63,6 +63,7 @@
 
 #include "ctld.hh"
 #include "control.hh"
+#include "isns.hh"
 
 struct arg {
 	std::string_view name;
@@ -1073,6 +1074,7 @@ client::target_add(struct conf &config, std::string_view id,
 		}
 	}
 
+	std::string old_primary = config.control_primary_target_name();
 	struct target *tgt = config.add_target(name.c_str());
 	if (tgt == nullptr) {
 		do_write("ERR: error creating target");
@@ -1126,6 +1128,7 @@ client::target_add(struct conf &config, std::string_view id,
 		return;
 	}
 
+	config.control_refresh_isns(old_primary);
 	do_write("OK");
 }
 
@@ -1371,6 +1374,10 @@ conf::control_del_target(std::string_view target_name, bool refresh_isns)
 	if (it == conf_targets.end())
 		return (false);
 
+	std::string old_primary;
+	if (refresh_isns)
+		old_primary = control_primary_target_name();
+
 	struct target *tgt = it->second.get();
 	if (conf_first_target == tgt)
 		conf_first_target = nullptr;
@@ -1380,7 +1387,18 @@ conf::control_del_target(std::string_view target_name, bool refresh_isns)
 	if (conf_first_target == nullptr && !conf_targets.empty())
 		conf_first_target = conf_targets.begin()->second.get();
 
+	if (refresh_isns)
+		control_refresh_isns(old_primary);
+
 	return (true);
+}
+
+std::string
+conf::control_primary_target_name() const
+{
+	if (conf_first_target == nullptr)
+		return ("");
+	return (conf_first_target->name());
 }
 
 void
@@ -1439,6 +1457,57 @@ conf::control_map_lun(struct lun *lun, uint32_t from_lun, uint32_t to_lun)
 		collect(kv.second.get());
 
 	return (apply_lun_map_ops(ops));
+}
+
+void
+conf::control_refresh_isns(std::string_view old_primary)
+{
+	if (conf_isns.empty())
+		return;
+
+	char hostname[256];
+	if (gethostname(hostname, sizeof(hostname)) != 0)
+		log_err(1, "gethostname");
+
+	std::string old_name(old_primary);
+	for (auto &kv : conf_isns) {
+		struct isns *server = &kv.second;
+		bool deregister = !old_name.empty();
+		bool reg = !conf_targets.empty() && !conf_portal_groups.empty();
+
+		if (!deregister && !reg)
+			continue;
+
+		start_timer(conf_isns_timeout);
+		freebsd::fd_up s = server->connect();
+		if (!s) {
+			stop_timer();
+			continue;
+		}
+
+		if (deregister) {
+			struct target *saved = conf_first_target;
+			std::unique_ptr<target> old_target;
+			if (saved == nullptr || old_name != saved->name()) {
+				old_target = iscsi_make_target(this, old_name);
+				conf_first_target = old_target.get();
+			}
+			struct isns_req req = isns_deregister_request(hostname);
+			conf_first_target = saved;
+			old_target.reset();
+			server->send_request(s, std::move(req));
+		}
+
+		if (reg) {
+			struct isns_req req = isns_register_request(hostname);
+			server->send_request(s, std::move(req));
+		}
+
+		s.reset();
+		stop_timer();
+	}
+
+	isns_schedule_update();
 }
 
 void

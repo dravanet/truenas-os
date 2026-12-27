@@ -533,10 +533,12 @@ struct conf {
 	bool control_del_lun(struct lun *lun);
 	bool control_del_target(std::string_view target_name,
 	    bool refresh_isns);
+	std::string control_primary_target_name() const;
 	void control_remove_port(struct port *port);
 	bool control_insert_lun(std::unique_ptr<lun> &newlun);
 	bool control_map_lun(struct lun *lun, uint32_t from_lun,
 	    uint32_t to_lun);
+	void control_refresh_isns(std::string_view old_primary);
 private:
 	struct isns_req isns_register_request(const char *hostname);
 	struct isns_req isns_check_request(const char *hostname);
