@@ -531,8 +531,9 @@ struct conf {
 
 	bool control_del_auth_group(std::string_view ag_name);
 	bool control_del_lun(struct lun *lun);
-	void control_del_target(std::string_view target_name);
-	void control_del_port(struct target *target, struct portal_group *pg);
+	bool control_del_target(std::string_view target_name,
+	    bool refresh_isns);
+	void control_remove_port(struct port *port);
 	bool control_insert_lun(std::unique_ptr<lun> &newlun);
 	bool control_map_lun(struct lun *lun, uint32_t from_lun,
 	    uint32_t to_lun);

@@ -117,6 +117,7 @@ static bool unquote(std::string_view src, std::string *dst);
 static std::vector<std::string_view> split(std::string_view str, char delim);
 static std::vector<std::string_view> split_exact(std::string_view str,
     char delim);
+static std::string normalize_target_name(std::string_view name);
 
 static bool
 parse_unsigned_long(const std::string &str, unsigned long *value)
@@ -153,34 +154,6 @@ parse_unsigned_long_long(const std::string &str, unsigned long long *value)
 
 	try {
 		parsed = std::stoull(str, &pos);
-	} catch (...) {
-		return (false);
-	}
-
-	if (pos != str.size())
-		return (false);
-
-	*value = parsed;
-	return (true);
-}
-
-static bool
-parse_int(const std::string &str, int *value)
-{
-	size_t pos = 0;
-	int parsed;
-	size_t start = 0;
-
-	if (str.empty())
-		return (false);
-	if (str[0] == '-')
-		start = 1;
-	if (start == str.size() ||
-	    str.find_first_not_of("0123456789", start) != std::string::npos)
-		return (false);
-
-	try {
-		parsed = std::stoi(str, &pos);
 	} catch (...) {
 		return (false);
 	}
@@ -510,6 +483,15 @@ unquote(std::string_view src, std::string *dst)
 
 	*dst = std::move(out);
 	return (true);
+}
+
+static std::string
+normalize_target_name(std::string_view name)
+{
+	std::string normalized(name);
+	for (char &ch : normalized)
+		ch = static_cast<char>(tolower(static_cast<unsigned char>(ch)));
+	return (normalized);
 }
 
 static bool
@@ -979,76 +961,169 @@ void
 client::target_add(struct conf &config, std::string_view id,
     const std::vector<arg> &args)
 {
-	static const char *help = "Usage: <id> [alias[=text]] [auth-group=name] [portal-group=pgname[:agname]]";
-	struct target *tgt;
+	static const char *help = "Usage: <id> [alias=<text>] [auth-group=<name>] [portal-group=<pgname>[:<agname>]]...";
+	struct portal_group_arg {
+		std::string name;
+		std::string auth_name;
+		bool has_auth;
+	};
 
 	if (id.empty()) {
 		do_write(help);
 		return;
 	}
 
-	std::string id_str(id);
-	tgt = config.add_target(id_str.c_str());
-	if (tgt == NULL) {
-		do_write(
-		    "ERR: error creating target: wrong name or target already exists");
+	std::string name = normalize_target_name(id);
+	if (name.empty() || !valid_iscsi_name(name.c_str(), log_warnx)) {
+		do_write("ERR: invalid target name");
+		return;
+	}
+	if (config.find_target(name) != nullptr) {
+		do_write("ERR: target already exists");
 		return;
 	}
 
+	std::set<std::string_view> arg_seen;
+	std::set<std::string> pg_seen;
+	bool have_alias = false;
+	bool have_auth = false;
+	std::string alias;
+	std::string auth_name;
+	std::vector<portal_group_arg> pgs;
+
 	for (const auto &arg : args) {
 		if (arg.name == "alias") {
-			if (!arg.value.empty())
-				tgt->set_alias(arg.value.c_str());
+			if (!arg_seen.insert(arg.name).second) {
+				do_write("ERR: duplicate arg: alias");
+				return;
+			}
+			if (!unquote(arg.value, &alias)) {
+				do_write("ERR: invalid percent encoding in alias");
+				return;
+			}
+			have_alias = true;
 		} else if (arg.name == "auth-group") {
-			if (arg.value.empty()) {
-				do_write(
-				    "ERR: must specify auth-group");
+			if (!arg_seen.insert(arg.name).second) {
+				do_write("ERR: duplicate arg: auth-group");
 				return;
 			}
-
-			std::string agname = unquote(arg.value);
-			if (!tgt->set_auth_group(agname.c_str())) {
-				do_write("ERR: unknown auth-group");
+			if (!unquote(arg.value, &auth_name) ||
+			    auth_name.empty()) {
+				do_write("ERR: must specify auth-group");
 				return;
 			}
+			have_auth = true;
 		} else if (arg.name == "portal-group") {
-			if (arg.value.empty()) {
-				do_write(
-				    "ERR: must specify portal-group");
+			auto parts = split_exact(arg.value, ':');
+			if (parts.empty() || parts.size() > 2) {
+				do_write("ERR: invalid portal-group");
 				return;
 			}
-
-			auto parts = split(arg.value, ':');
-			std::string pgname_uq = unquote(parts[0]);
-			std::string agname_uq;
-			const char *agname_cstr = nullptr;
-			if (parts.size() > 1) {
-				agname_uq = unquote(parts[1]);
-				agname_cstr = agname_uq.c_str();
-			}
-
-			if (!tgt->add_portal_group(pgname_uq.c_str(),
-			    agname_cstr)) {
-				do_write(
-				    "ERR: failed to add portal-group");
+			portal_group_arg pgarg;
+			if (!unquote(parts[0], &pgarg.name) ||
+			    pgarg.name.empty()) {
+				do_write("ERR: invalid portal-group");
 				return;
 			}
+			pgarg.has_auth = parts.size() == 2;
+			if (pgarg.has_auth) {
+				if (!unquote(parts[1], &pgarg.auth_name) ||
+				    pgarg.auth_name.empty()) {
+					do_write("ERR: invalid portal-group");
+					return;
+				}
+			}
+			if (!pg_seen.insert(pgarg.name).second) {
+				do_write("ERR: duplicate portal-group: %s",
+				    pgarg.name.c_str());
+				return;
+			}
+			pgs.push_back(std::move(pgarg));
 		} else {
-			do_write("UNKNOWN_ARG");
+			do_write("ERR: unknown arg: %s",
+			    std::string(arg.name).c_str());
 			return;
 		}
 	}
 
-	if (tgt->auth_group() == nullptr) {
-		tgt->set_auth_group("default");
+	if (!have_auth)
+		auth_name = "default";
+	if (config.find_auth_group(auth_name) == nullptr) {
+		do_write("ERR: unknown auth-group: %s", auth_name.c_str());
+		return;
+	}
+	if (pgs.empty()) {
+		if (config.find_portal_group("default") == nullptr) {
+			do_write("ERR: unknown portal-group: default");
+			return;
+		}
+		pgs.push_back({"default", "", false});
+	}
+	for (const auto &pgarg : pgs) {
+		if (config.find_portal_group(pgarg.name) == nullptr) {
+			do_write("ERR: unknown portal-group: %s",
+			    pgarg.name.c_str());
+			return;
+		}
+		if (pgarg.has_auth &&
+		    config.find_auth_group(pgarg.auth_name) == nullptr) {
+			do_write("ERR: unknown auth-group: %s",
+			    pgarg.auth_name.c_str());
+			return;
+		}
 	}
 
-	if (tgt->ports().empty()) {
-		tgt->add_portal_group("default", nullptr);
+	struct target *tgt = config.add_target(name.c_str());
+	if (tgt == nullptr) {
+		do_write("ERR: error creating target");
+		return;
 	}
 
-	for (auto *port : tgt->ports()) {
-		port->kernel_add();
+	bool failed = false;
+	std::vector<struct port *> added_ports;
+
+	if (have_alias && !tgt->set_alias(alias))
+		failed = true;
+	if (!failed && !tgt->set_auth_group(auth_name.c_str()))
+		failed = true;
+	if (!failed) {
+		for (const auto &pgarg : pgs) {
+			const char *ag = pgarg.has_auth ?
+			    pgarg.auth_name.c_str() : nullptr;
+			if (!tgt->add_portal_group(pgarg.name.c_str(), ag)) {
+				failed = true;
+				break;
+			}
+		}
+	}
+	if (!failed) {
+		std::vector<struct port *> ports(tgt->ports().begin(),
+		    tgt->ports().end());
+		for (struct port *port : ports) {
+			if (is_dummy_target_port(port))
+				continue;
+			if (!port->kernel_add()) {
+				failed = true;
+				break;
+			}
+			added_ports.push_back(port);
+		}
+	}
+
+	if (failed) {
+		for (auto it = added_ports.rbegin(); it != added_ports.rend();
+		    ++it) {
+			if (!(*it)->kernel_remove())
+				log_warnx("failed to roll back port for target "
+				    "\"%s\"", name.c_str());
+		}
+		std::vector<struct port *> ports(tgt->ports().begin(),
+		    tgt->ports().end());
+		for (struct port *port : ports)
+			config.control_remove_port(port);
+		config.control_del_target(name, false);
+		do_write("ERR: failed to create target");
+		return;
 	}
 
 	do_write("OK");
@@ -1058,36 +1133,33 @@ void
 client::target_set_lun(struct conf &config, std::string_view id,
     const std::vector<arg> &args)
 {
-	static const char *help = "Usage: <id> [lunX=vol]...";
-	struct target *tgt;
+	static const char *help = "Usage: <id> [lun<index>=<lun-name>]...";
 
 	if (id.empty()) {
 		do_write(help);
 		return;
 	}
 
-	std::string id_str(id);
-	tgt = config.find_target(id_str.c_str());
-	if (tgt == NULL) {
+	std::string name = normalize_target_name(id);
+	struct target *tgt = config.find_target(name);
+	if (tgt == nullptr) {
 		do_write("ERR: target not found");
 		return;
 	}
 
-	std::vector<struct lun *> desired(MAX_LUNS, nullptr);
-	std::vector<bool> seen(MAX_LUNS, false);
+	std::array<struct lun *, MAX_LUNS> desired = {};
+	std::array<bool, MAX_LUNS> seen = {};
 
 	for (const auto &arg : args) {
-		if (arg.name.compare(0, 3, "lun") != 0) {
+		if (arg.name.size() <= 3 ||
+		    arg.name.compare(0, 3, "lun") != 0) {
 			do_write("ERR: unknown arg: %s",
 			    std::string(arg.name).c_str());
 			return;
 		}
-
-		struct lun *lun;
-		int idx;
-
-		if (!parse_int(std::string(arg.name.substr(3)), &idx) ||
-		    idx < 0 || idx > MAX_LUNS - 1) {
+		std::string idx_str(arg.name.substr(3));
+		unsigned long idx;
+		if (!parse_unsigned_long(idx_str, &idx) || idx >= MAX_LUNS) {
 			do_write("ERR: invalid lun index");
 			return;
 		}
@@ -1097,18 +1169,21 @@ client::target_set_lun(struct conf &config, std::string_view id,
 		}
 		seen[idx] = true;
 
-		if (!arg.value.empty()) {
-			std::string lunname = unquote(arg.value);
-			lun = config.find_lun(lunname.c_str());
-
-			if (lun == NULL) {
+		std::string lunname;
+		if (!unquote(arg.value, &lunname)) {
+			do_write("ERR: invalid percent encoding in lun name");
+			return;
+		}
+		if (!lunname.empty()) {
+			struct lun *lun = config.find_lun(lunname);
+			if (lun == nullptr) {
 				do_write("ERR: lun not found: %s",
-				    arg.value.c_str());
+				    lunname.c_str());
 				return;
 			}
 			if (lun->ctl_lun() < 0) {
 				do_write("ERR: lun not active: %s",
-				    arg.value.c_str());
+				    lunname.c_str());
 				return;
 			}
 			desired[idx] = lun;
@@ -1156,26 +1231,50 @@ client::target_del(struct conf &config, std::string_view id,
     const std::vector<arg> &args)
 {
 	static const char *help = "Usage: <id>";
-	struct target *tgt;
-	(void)args;
 
 	if (id.empty()) {
 		do_write(help);
 		return;
 	}
+	if (!args.empty()) {
+		do_write("ERR: unexpected arguments");
+		return;
+	}
 
-	tgt = config.find_target(id);
-	if (tgt == NULL) {
+	std::string name = normalize_target_name(id);
+	struct target *tgt = config.find_target(name);
+	if (tgt == nullptr) {
 		do_write("OK - not found");
 		return;
 	}
 
-	for (auto *port : tgt->ports()) {
-		port->kernel_remove();
-		config.control_del_port(tgt, port->portal_group());
+	std::vector<struct port *> ports(tgt->ports().begin(),
+	    tgt->ports().end());
+	std::vector<struct port *> removed;
+
+	for (struct port *port : ports) {
+		if (is_dummy_target_port(port))
+			continue;
+		if (!port->kernel_remove()) {
+			for (auto it = removed.rbegin(); it != removed.rend();
+			    ++it) {
+				if (!(*it)->kernel_add())
+					log_warnx("failed to restore port for "
+					    "target \"%s\"", name.c_str());
+			}
+			do_write("ERR: failed to remove port");
+			return;
+		}
+		removed.push_back(port);
 	}
 
-	config.control_del_target(id);
+	for (struct port *port : ports)
+		config.control_remove_port(port);
+
+	if (!config.control_del_target(name, true)) {
+		do_write("ERR: failed to delete target");
+		return;
+	}
 
 	do_write("OK");
 }
@@ -1265,13 +1364,36 @@ conf::control_del_lun(struct lun *lun)
 	return (false);
 }
 
-void target::control_set_lun(int idx, struct lun *lun)
+bool
+conf::control_del_target(std::string_view target_name, bool refresh_isns)
 {
-	if (idx < 0 || idx > MAX_LUNS - 1) {
-		return;
-	}
+	auto it = conf_targets.find(std::string(target_name));
+	if (it == conf_targets.end())
+		return (false);
 
-	t_luns[idx] = lun;
+	struct target *tgt = it->second.get();
+	if (conf_first_target == tgt)
+		conf_first_target = nullptr;
+
+	conf_targets.erase(it);
+
+	if (conf_first_target == nullptr && !conf_targets.empty())
+		conf_first_target = conf_targets.begin()->second.get();
+
+	return (true);
+}
+
+void
+conf::control_remove_port(struct port *port)
+{
+	for (auto it = conf_ports.begin(); it != conf_ports.end(); ++it) {
+		if (it->second.get() == port) {
+			port->clear_references();
+			conf_ports.erase(it);
+			return;
+		}
+	}
+	port->clear_references();
 }
 
 bool
@@ -1319,27 +1441,21 @@ conf::control_map_lun(struct lun *lun, uint32_t from_lun, uint32_t to_lun)
 	return (apply_lun_map_ops(ops));
 }
 
-void conf::control_del_target(std::string_view target_name)
+void
+target::control_set_lun(int idx, struct lun *lun)
 {
-	conf_targets.erase(std::string(target_name));
-}
-
-void conf::control_del_port(struct target *target, struct portal_group *pg)
-{
-	std::string name = freebsd::stringf("%s-%s", pg->name(),
-	    target->name());
-	auto it = conf_ports.find(name);
-	if (it == conf_ports.end()) {
+	if (idx < 0 || idx > MAX_LUNS - 1)
 		return;
-	}
 
-	pg->control_remove_port(target);
-	conf_ports.erase(it);
+	t_luns[idx] = lun;
 }
 
-void portal_group::control_remove_port(struct target *target)
+void
+portal_group::control_remove_port(struct target *target)
 {
-	pg_ports.erase(target->name());
+	auto it = pg_ports.find(std::string(target->name()));
+	if (it != pg_ports.end())
+		pg_ports.erase(it);
 }
 
 bool
