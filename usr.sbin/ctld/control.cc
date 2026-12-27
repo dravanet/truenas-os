@@ -184,6 +184,56 @@ parse_int(const std::string &str, int *value)
 	return (true);
 }
 
+static bool
+is_dummy_target_port(const struct port *port)
+{
+	const auto *pgport = dynamic_cast<const portal_group_port *>(port);
+	return (pgport != nullptr && pgport->is_dummy());
+}
+
+struct lun_map_op {
+	struct port *port;
+	uint32_t plun;
+	uint32_t old_lun;
+	uint32_t new_lun;
+};
+
+static bool
+apply_lun_map_ops(const std::vector<lun_map_op> &ops)
+{
+	std::vector<lun_map_op> applied;
+	applied.reserve(ops.size());
+
+	for (const lun_map_op &op : ops) {
+		if (op.old_lun == op.new_lun)
+			continue;
+
+		struct ctl_lun_map lm;
+		lm.port = op.port->ctl_port();
+		lm.plun = op.plun;
+		lm.lun = op.new_lun;
+		if (ioctl(ctl_fd, CTL_LUN_MAP, &lm) != 0) {
+			log_warn("CTL_LUN_MAP ioctl failed for port %u lun %u",
+			    lm.port, lm.plun);
+			for (auto it = applied.rbegin(); it != applied.rend();
+			    ++it) {
+				struct ctl_lun_map rlm;
+				rlm.port = it->port->ctl_port();
+				rlm.plun = it->plun;
+				rlm.lun = it->old_lun;
+				if (ioctl(ctl_fd, CTL_LUN_MAP, &rlm) != 0)
+					log_warn("failed to restore CTL_LUN_MAP "
+					    "for port %u lun %u", rlm.port,
+					    rlm.plun);
+			}
+			return (false);
+		}
+		applied.push_back(op);
+	}
+
+	return (true);
+}
+
 int
 control_init(const char *sock, int kqfd)
 {
@@ -649,34 +699,64 @@ client::lun_set(struct conf &config, std::string_view id,
 		return;
 	}
 
-	struct lun *lun = config.find_lun(id);
-	bool update{false};
-	if (lun != nullptr) {
-		// If ctl-lun is not specified, keep the old one
-		if (newlun.ctl_lun() == -1) {
-			newlun.set_ctl_lun(lun->ctl_lun());
-		}
-
-		if (newlun.ctl_lun() != lun->ctl_lun() || newlun.changed(*lun)) {
-			lun->kernel_remove();
-		} else {
-			update = true;
-		}
-	} else {
-		lun = config.add_lun(std::string(id).c_str());
-		if (lun == nullptr) {
+	struct lun *oldlun = config.find_lun(id);
+	if (oldlun == nullptr) {
+		oldlun = config.add_lun(std::string(id).c_str());
+		if (oldlun == nullptr) {
 			do_write("ERR: failed to add lun");
 			return;
 		}
+		*oldlun = std::move(newlun);
+		oldlun->kernel_add();
+		do_write("OK");
+		return;
 	}
-	*lun = std::move(newlun);
 
-	if (update) {
-		lun->kernel_modify();
+	int old_id = oldlun->ctl_lun();
+	// If ctl-lun is not specified, keep the old one
+	if (newlun.ctl_lun() == -1) {
+		newlun.set_ctl_lun(old_id);
+	}
+
+	bool recreate = newlun.ctl_lun() != old_id ||
+	    newlun.changed(*oldlun);
+	if (!recreate) {
+		if (!newlun.kernel_modify()) {
+			do_write("ERR: failed to modify lun");
+			return;
+		}
 	} else {
-		lun->kernel_add();
+		if (old_id >= 0 && !oldlun->kernel_remove()) {
+			do_write("ERR: failed to remove lun");
+			return;
+		}
+		if (!newlun.kernel_add()) {
+			if (old_id >= 0 && !oldlun->kernel_add())
+				log_warnx("failed to restore lun \"%s\"",
+				    oldlun->name());
+			do_write("ERR: failed to add lun");
+			return;
+		}
+
+		int new_id = newlun.ctl_lun();
+		if (new_id != old_id) {
+			uint32_t from = old_id >= 0 ?
+			    static_cast<uint32_t>(old_id) : UINT32_MAX;
+			if (!config.control_map_lun(oldlun, from,
+			    static_cast<uint32_t>(new_id))) {
+				if (new_id >= 0 && !newlun.kernel_remove())
+					log_warnx("failed to roll back lun "
+					    "\"%s\"", newlun.name());
+				if (old_id >= 0 && !oldlun->kernel_add())
+					log_warnx("failed to restore lun "
+					    "\"%s\"", oldlun->name());
+				do_write("ERR: failed to update lun mappings");
+				return;
+			}
+		}
 	}
 
+	*oldlun = std::move(newlun);
 	do_write("OK");
 }
 
@@ -699,7 +779,23 @@ client::lun_del(struct conf &config, std::string_view id,
 		return;
 	}
 
-	lun->kernel_remove();
+	int old_id = lun->ctl_lun();
+	if (old_id >= 0) {
+		if (!config.control_map_lun(lun, static_cast<uint32_t>(old_id),
+		    UINT32_MAX)) {
+			do_write("ERR: failed to unmap lun");
+			return;
+		}
+		if (!lun->kernel_remove()) {
+			if (!config.control_map_lun(lun, UINT32_MAX,
+			    static_cast<uint32_t>(old_id)))
+				log_warnx("failed to restore lun mappings for "
+				    "\"%s\"", lun->name());
+			do_write("ERR: failed to remove lun");
+			return;
+		}
+	}
+
 	config.delete_target_luns(lun);
 	config.control_del_lun(id);
 
@@ -804,54 +900,80 @@ client::target_set_lun(struct conf &config, std::string_view id,
 		return;
 	}
 
-	for (const auto &arg : args) {
-		if (arg.name.compare(0, 3, "lun") == 0) {
-			struct lun *lun;
-			int idx;
+	std::vector<struct lun *> desired(MAX_LUNS, nullptr);
+	std::vector<bool> seen(MAX_LUNS, false);
 
-			if (!parse_int(std::string(arg.name.substr(3)), &idx) ||
-			    idx < 0 || idx > MAX_LUNS - 1) {
-				do_write("ERR: invalid lun index");
+	for (const auto &arg : args) {
+		if (arg.name.compare(0, 3, "lun") != 0) {
+			do_write("ERR: unknown arg: %s",
+			    std::string(arg.name).c_str());
+			return;
+		}
+
+		struct lun *lun;
+		int idx;
+
+		if (!parse_int(std::string(arg.name.substr(3)), &idx) ||
+		    idx < 0 || idx > MAX_LUNS - 1) {
+			do_write("ERR: invalid lun index");
+			return;
+		}
+		if (seen[idx]) {
+			do_write("ERR: duplicate lun index");
+			return;
+		}
+		seen[idx] = true;
+
+		if (!arg.value.empty()) {
+			std::string lunname = unquote(arg.value);
+			lun = config.find_lun(lunname.c_str());
+
+			if (lun == NULL) {
+				do_write("ERR: lun not found: %s",
+				    arg.value.c_str());
 				return;
 			}
-
-			if (!arg.value.empty()) {
-				std::string lunname = unquote(arg.value);
-				lun = config.find_lun(lunname.c_str());
-
-				if (lun == NULL) {
-					do_write(
-					    "ERR: lun not found: %s",
-					    arg.value.c_str());
-					return;
-				}
-			} else {
-				lun = NULL;
+			if (lun->ctl_lun() < 0) {
+				do_write("ERR: lun not active: %s",
+				    arg.value.c_str());
+				return;
 			}
-
-			tgt->control_set_lun(idx, lun);
-
-			for (auto *port : tgt->ports()) {
-				struct ctl_lun_map lm;
-
-				const portal_group_port *pgport =
-				    dynamic_cast<const portal_group_port *>(port);
-				if (pgport == nullptr)
-					continue;
-
-				lm.port = pgport->ctl_port();
-				lm.plun = idx;
-
-				if (lun == NULL)
-					lm.lun = UINT32_MAX;
-				else
-					lm.lun = lun->ctl_lun();
-
-				if (ioctl(ctl_fd, CTL_LUN_MAP, &lm) != 0)
-					log_warn("CTL_LUN_MAP ioctl failed");
-			}
+			desired[idx] = lun;
 		}
 	}
+
+	std::vector<lun_map_op> ops;
+	for (int idx = 0; idx < MAX_LUNS; idx++) {
+		const struct lun *oldlun = tgt->lun(idx);
+		uint32_t old_lun;
+		if (oldlun == nullptr) {
+			old_lun = UINT32_MAX;
+		} else {
+			if (oldlun->ctl_lun() < 0) {
+				do_write("ERR: existing lun is not active");
+				return;
+			}
+			old_lun = static_cast<uint32_t>(oldlun->ctl_lun());
+		}
+		uint32_t new_lun = desired[idx] == nullptr ? UINT32_MAX :
+		    static_cast<uint32_t>(desired[idx]->ctl_lun());
+		if (old_lun == new_lun)
+			continue;
+		for (struct port *port : tgt->ports()) {
+			if (is_dummy_target_port(port))
+				continue;
+			ops.push_back({port, static_cast<uint32_t>(idx),
+			    old_lun, new_lun});
+		}
+	}
+
+	if (!apply_lun_map_ops(ops)) {
+		do_write("ERR: failed to update lun mappings");
+		return;
+	}
+
+	for (int idx = 0; idx < MAX_LUNS; idx++)
+		tgt->control_set_lun(idx, desired[idx]);
 
 	do_write("OK");
 }
@@ -1000,6 +1122,37 @@ void target::control_set_lun(int idx, struct lun *lun)
 	}
 
 	t_luns[idx] = lun;
+}
+
+bool conf::control_map_lun(struct lun *lun, uint32_t from_lun,
+    uint32_t to_lun)
+{
+	if (lun == nullptr)
+		return (false);
+	if (from_lun == to_lun)
+		return (true);
+
+	std::vector<lun_map_op> ops;
+
+	auto collect = [&](struct target *tgt) {
+		for (int idx = 0; idx < MAX_LUNS; idx++) {
+			if (tgt->lun(idx) != lun)
+				continue;
+			for (struct port *port : tgt->ports()) {
+				if (is_dummy_target_port(port))
+					continue;
+				ops.push_back({port, static_cast<uint32_t>(idx),
+				    from_lun, to_lun});
+			}
+		}
+	};
+
+	for (auto &kv : conf_targets)
+		collect(kv.second.get());
+	for (auto &kv : conf_controllers)
+		collect(kv.second.get());
+
+	return (apply_lun_map_ops(ops));
 }
 
 void conf::control_del_target(std::string_view target_name)

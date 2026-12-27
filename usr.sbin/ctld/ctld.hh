@@ -531,6 +531,8 @@ struct conf {
 	void control_del_lun(std::string_view lun_name);
 	void control_del_target(std::string_view target_name);
 	void control_del_port(struct target *target, struct portal_group *pg);
+	bool control_map_lun(struct lun *lun, uint32_t from_lun,
+	    uint32_t to_lun);
 private:
 	struct isns_req isns_register_request(const char *hostname);
 	struct isns_req isns_check_request(const char *hostname);
