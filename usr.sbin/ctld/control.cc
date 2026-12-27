@@ -68,6 +68,7 @@ struct client {
 	char rbuf[16384];
 
 	client(int fd_) : fd(fd_) { rbuf[0] = 0; }
+	~client();
 
 	void do_read(struct conf &config);
 	void do_write(const char *fmt, ...);
@@ -244,8 +245,6 @@ control_shutdown(void)
 void
 control_postfork(void)
 {
-	for (auto &kv : clients)
-		::close(kv.second->fd);
 	clients.clear();
 
 	if (control_fd >= 0) {
@@ -269,16 +268,23 @@ control_handle_kqueue(struct conf &config, struct kevent *kev)
 		socklen_t cl_addr_len = sizeof(cl_addr);
 		int clfd;
 
-		clfd = accept(control_fd, (struct sockaddr *)&cl_addr,
-		    &cl_addr_len);
-		if (clfd >= 0)
-			client_new(clfd);
+		clfd = accept4(control_fd, (struct sockaddr *)&cl_addr,
+		    &cl_addr_len, SOCK_NONBLOCK | SOCK_CLOEXEC);
+		if (clfd < 0) {
+			if (errno != EAGAIN && errno != EWOULDBLOCK &&
+			    errno != EINTR)
+				log_warn("accept");
+			return;
+		}
+		client_new(clfd);
 		return;
 	}
 
 	auto it = clients.find(kev->ident);
 	if (it != clients.end()) {
 		it->second->do_read(config);
+		if (it->second->fd < 0)
+			clients.erase(it);
 	}
 }
 
@@ -297,16 +303,25 @@ client_new(int fd)
 	clients[fd] = std::move(cl);
 }
 
+client::~client()
+{
+	if (fd >= 0)
+		::close(fd);
+}
+
 void
 client::close()
 {
 	struct kevent kev;
 
+	if (fd < 0)
+		return;
+
 	EV_SET(&kev, fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
 	kevent(kqfd_control, &kev, 1, NULL, 0, NULL);
 
 	::close(fd);
-	clients.erase(fd);
+	fd = -1;
 }
 
 static std::vector<std::string_view> split(std::string_view str, char delim)
@@ -331,7 +346,14 @@ void
 client::do_read(struct conf &config)
 {
 	int len = read(fd, rbuf, sizeof(rbuf) - 1);
-	if (len <= 0) {
+	if (len < 0) {
+		if (errno == EAGAIN || errno == EWOULDBLOCK ||
+		    errno == EINTR)
+			return;
+		close();
+		return;
+	}
+	if (len == 0) {
 		close();
 		return;
 	}
@@ -392,6 +414,9 @@ client::do_write(const char *fmt, ...)
 {
 	va_list ap, ap_copy;
 	int len;
+
+	if (fd < 0)
+		return;
 
 	va_start(ap, fmt);
 	va_copy(ap_copy, ap);
