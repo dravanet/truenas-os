@@ -298,18 +298,32 @@ client::do_read(struct conf &config)
 void
 client::do_write(const char *fmt, ...)
 {
-	char buf[1024];
+	va_list ap, ap_copy;
 	int len;
-	va_list ap;
 
 	va_start(ap, fmt);
-	len = vsnprintf(buf, sizeof(buf) - 1, fmt, ap);
+	va_copy(ap_copy, ap);
+	len = vsnprintf(nullptr, 0, fmt, ap);
 	va_end(ap);
+	if (len < 0) {
+		va_end(ap_copy);
+		close();
+		return;
+	}
 
-	strcat(buf + len, "\n");
-	len += 1;
+	std::string msg(static_cast<size_t>(len) + 1, '\0');
+	len = vsnprintf(msg.data(), msg.size(), fmt, ap_copy);
+	va_end(ap_copy);
+	if (len < 0) {
+		close();
+		return;
+	}
 
-	if (send(fd, buf, len, MSG_NOSIGNAL) != len)
+	msg.resize(static_cast<size_t>(len));
+	msg.push_back('\n');
+
+	if (send(fd, msg.data(), msg.size(), MSG_NOSIGNAL) !=
+	    static_cast<ssize_t>(msg.size()))
 		close();
 }
 
