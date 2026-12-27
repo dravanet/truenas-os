@@ -30,6 +30,7 @@
 #include <sys/types.h>
 #include <sys/event.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <errno.h>
@@ -111,23 +112,31 @@ int
 control_init(const char *sock, int kqfd)
 {
 	struct kevent kev;
+	mode_t old_umask;
 
 	memset(&addr, 0, sizeof(addr));
 	addr.sun_len = sizeof(addr);
 	addr.sun_family = AF_UNIX;
 
 	kqfd_control = kqfd;
-	control_fd = socket(PF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK, 0);
+	control_fd = socket(PF_UNIX,
+	    SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
 	if (control_fd == -1)
 		return (-1);
 
 	strlcpy(addr.sun_path, sock, sizeof(addr.sun_path));
 
+	old_umask = umask(S_IRWXG | S_IRWXO | S_IXUSR);
 	if (bind(control_fd, (struct sockaddr *)&addr, sizeof(addr)) != 0) {
+		int saved_errno = errno;
+
+		umask(old_umask);
 		close(control_fd);
 		control_fd = -1;
+		errno = saved_errno;
 		return (-1);
 	}
+	umask(old_umask);
 
 	if (listen(control_fd, 10) == -1) {
 		close(control_fd);
