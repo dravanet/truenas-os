@@ -271,7 +271,7 @@ struct port {
 	virtual void control_reset_auth_group() {}
 	virtual struct portal_group *portal_group() const { return nullptr; }
 
-	virtual bool is_dummy() const { return true; }
+	virtual bool is_dummy() const { return false; }
 
 	virtual void clear_references();
 

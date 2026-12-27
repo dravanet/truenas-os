@@ -660,7 +660,8 @@ void
 portal_group::remove_port(struct portal_group_port *port)
 {
 	auto it = pg_ports.find(port->target()->name());
-	pg_ports.erase(it);
+	if (it != pg_ports.end())
+		pg_ports.erase(it);
 }
 
 freebsd::nvlist_up
