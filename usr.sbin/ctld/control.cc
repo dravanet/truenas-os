@@ -46,6 +46,7 @@
 #include <cam/ctl/ctl_ioctl.h>
 
 #include <algorithm>
+#include <exception>
 #include <list>
 #include <map>
 #include <memory>
@@ -107,6 +108,80 @@ const std::map<std::string, client::command_func>& client::get_commands() {
 
 static std::string unquote(std::string_view src);
 static std::vector<std::string_view> split(std::string_view str, char delim);
+
+static bool
+parse_unsigned_long(const std::string &str, unsigned long *value)
+{
+	size_t pos = 0;
+	unsigned long parsed;
+
+	if (str.empty() ||
+	    str.find_first_not_of("0123456789") != std::string::npos)
+		return (false);
+
+	try {
+		parsed = std::stoul(str, &pos);
+	} catch (...) {
+		return (false);
+	}
+
+	if (pos != str.size())
+		return (false);
+
+	*value = parsed;
+	return (true);
+}
+
+static bool
+parse_unsigned_long_long(const std::string &str, unsigned long long *value)
+{
+	size_t pos = 0;
+	unsigned long long parsed;
+
+	if (str.empty() ||
+	    str.find_first_not_of("0123456789") != std::string::npos)
+		return (false);
+
+	try {
+		parsed = std::stoull(str, &pos);
+	} catch (...) {
+		return (false);
+	}
+
+	if (pos != str.size())
+		return (false);
+
+	*value = parsed;
+	return (true);
+}
+
+static bool
+parse_int(const std::string &str, int *value)
+{
+	size_t pos = 0;
+	int parsed;
+	size_t start = 0;
+
+	if (str.empty())
+		return (false);
+	if (str[0] == '-')
+		start = 1;
+	if (start == str.size() ||
+	    str.find_first_not_of("0123456789", start) != std::string::npos)
+		return (false);
+
+	try {
+		parsed = std::stoi(str, &pos);
+	} catch (...) {
+		return (false);
+	}
+
+	if (pos != str.size())
+		return (false);
+
+	*value = parsed;
+	return (true);
+}
 
 int
 control_init(const char *sock, int kqfd)
@@ -301,7 +376,15 @@ client::do_read(struct conf &config)
 		}
 	}
 
-	(this->*(it->second))(config, id, args);
+	try {
+		(this->*(it->second))(config, id, args);
+	} catch (const std::exception &e) {
+		log_warnx("control command failed: %s", e.what());
+		do_write("ERR: internal error");
+	} catch (...) {
+		log_warnx("control command failed");
+		do_write("ERR: internal error");
+	}
 }
 
 void
@@ -460,13 +543,20 @@ client::lun_set(struct conf &config, std::string_view id,
 				return;
 			}
 		} else if (arg.name == "blocksize") {
-			if (!newlun.set_blocksize(std::stoul(arg.value))) {
+			unsigned long value;
+
+			if (!parse_unsigned_long(arg.value, &value) ||
+			    !newlun.set_blocksize(value)) {
 				do_write(
 				    "ERR: blocksize: invalid value");
 				return;
 			}
 		} else if (arg.name == "ctl-lun") {
-			if (!newlun.set_ctl_lun(std::stoul(arg.value))) {
+			unsigned long value;
+
+			if (!parse_unsigned_long(arg.value, &value) ||
+			    value > UINT32_MAX ||
+			    !newlun.set_ctl_lun(static_cast<uint32_t>(value))) {
 				do_write(
 				    "ERR: ctl-lun: invalid value");
 				return;
@@ -515,7 +605,10 @@ client::lun_set(struct conf &config, std::string_view id,
 				return;
 			}
 		} else if (arg.name == "size") {
-			if (!newlun.set_size(std::stoull(arg.value))) {
+			unsigned long long value;
+
+			if (!parse_unsigned_long_long(arg.value, &value) ||
+			    !newlun.set_size(value)) {
 				do_write(
 				    "ERR: size: invalid value");
 				return;
@@ -689,9 +782,10 @@ client::target_set_lun(struct conf &config, std::string_view id,
 	for (const auto &arg : args) {
 		if (arg.name.compare(0, 3, "lun") == 0) {
 			struct lun *lun;
+			int idx;
 
-			int idx = std::stoi(std::string(arg.name.substr(3)));
-			if (idx < 0 || idx > MAX_LUNS - 1) {
+			if (!parse_int(std::string(arg.name.substr(3)), &idx) ||
+			    idx < 0 || idx > MAX_LUNS - 1) {
 				do_write("ERR: invalid lun index");
 				return;
 			}
